@@ -31,6 +31,7 @@
 #include "zip.h"
 #include "cdimage.h"
 #include "event_log.h"
+#include "edmd.h"
 #ifndef DISABLE_NUKLEAR
 #include "nuklear_ui/blastem_nuklear.h"
 #endif
@@ -318,6 +319,10 @@ void lockon_media(char *lock_on_path)
 
 static uint32_t opts = 0;
 static uint8_t force_region = 0;
+//SD card image of the emulated Mega EverDrive (-E), NULL when not in use, and
+//the OS image to boot instead of the card's /EDMD/MDOS.BIN (-M)
+static char *edmd_sd_path;
+static char *edmd_os_path;
 void init_system_with_media(char *path, system_type force_stype)
 {
 	if (game_system) {
@@ -339,12 +344,19 @@ void init_system_with_media(char *path, system_type force_stype)
 	free(cart.extension);
 	free(cart.orig_path);
 	system_type stype = SYSTEM_UNKNOWN;
-	if (!(cart.size = load_media(path, &cart, &stype))) {
-		fatal_error("Failed to open %s for reading\n", path);
-	}
-
-	if (force_stype != SYSTEM_UNKNOWN) {
-		stype = force_stype;
+	if (edmd_sd_path && !strcmp(path, edmd_sd_path)) {
+		//reloading the Mega EverDrive: power cycle the cart with the same SD card
+		if (!edmd_load_media(path, edmd_os_path, &cart)) {
+			fatal_error("Failed to open SD card image %s for reading\n", path);
+		}
+		stype = SYSTEM_GENESIS;
+	} else {
+		if (!(cart.size = load_media(path, &cart, &stype))) {
+			fatal_error("Failed to open %s for reading\n", path);
+		}
+		if (force_stype != SYSTEM_UNKNOWN) {
+			stype = force_stype;
+		}
 	}
 	if (stype == SYSTEM_UNKNOWN) {
 		stype = detect_system_type(&cart);
@@ -534,6 +546,25 @@ int main(int argc, char ** argv)
 			case 'y':
 				opts |= YM_OPT_WAVE_LOG;
 				break;
+			case 'E':
+				i++;
+				if (i >= argc) {
+					fatal_error("-E must be followed by an SD card image filename\n");
+				}
+				if (loaded) {
+					fatal_error("-E can't be used together with a ROM file\n");
+				}
+				edmd_sd_path = strdup(argv[i]);
+				//the cart is set up after the options, so that -M can come after -E
+				loaded = 1;
+				break;
+			case 'M':
+				i++;
+				if (i >= argc) {
+					fatal_error("-M must be followed by an OS image filename\n");
+				}
+				edmd_os_path = strdup(argv[i]);
+				break;
 			case 'o': {
 				i++;
 				if (i >= argc) {
@@ -566,6 +597,11 @@ int main(int argc, char ** argv)
 					"	-g          Disable OpenGL rendering\n"
 					"	-s FILE     Load a GST format savestate from FILE\n"
 					"	-o FILE     Load FILE as a lock-on cartridge\n"
+					"	-E FILE     Emulate a Mega EverDrive cartridge with FILE as its SD card\n"
+					"	            image (a FAT16/FAT32 card with the OS in /EDMD/MDOS.BIN).\n"
+					"	            Takes the place of ROMFILE\n"
+					"	-M FILE     With -E, boot FILE as the Mega EverDrive OS instead of\n"
+					"	            /EDMD/MDOS.BIN on the SD card\n"
 					"	-d          Enter debugger on startup\n"
 					"	-n          Disable Z80\n"
 					"	-v          Display version number and exit\n"
@@ -593,6 +629,20 @@ int main(int argc, char ** argv)
 		} else if (height < 0) {
 			height = atoi(argv[i]);
 		}
+	}
+
+	if (edmd_os_path && !edmd_sd_path) {
+		fatal_error("-M needs -E: the OS image is booted on the emulated Mega EverDrive\n");
+	}
+	if (edmd_sd_path) {
+		if (cart.chain) {
+			fatal_error("-o can't be used with -E: the Mega EverDrive takes no lock-on cartridge\n");
+		}
+		if (!edmd_load_media(edmd_sd_path, edmd_os_path, &cart)) {
+			fatal_error("Failed to open SD card image %s for reading\n", edmd_sd_path);
+		}
+		romfname = strdup(edmd_sd_path);
+		stype = SYSTEM_GENESIS;
 	}
 
 	int def_width = 0, def_height = 0;

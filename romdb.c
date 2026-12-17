@@ -17,6 +17,7 @@
 #include "sft_mapper.h"
 #include "korean_sms_multi.h"
 #include "radica.h"
+#include "edmd.h"
 
 #define DOM_TITLE_START 0x120
 #define DOM_TITLE_END 0x150
@@ -96,6 +97,9 @@ void cart_serialize(system_header *sys, serialize_buffer *buf)
 	case MAPPER_RADICA:
 		radica_serialize(gen, buf);
 		break;
+	case MAPPER_EDMD:
+		edmd_serialize(gen, buf);
+		break;
 	}
 	end_section(buf);
 }
@@ -125,6 +129,9 @@ void cart_deserialize(deserialize_buffer *buf, void *vcontext)
 		break;
 	case MAPPER_RADICA:
 		radica_deserialize(buf, gen);
+		break;
+	case MAPPER_EDMD:
+		edmd_deserialize(buf, gen);
 		break;
 	}
 }
@@ -1442,6 +1449,11 @@ static tern_node *find_romdb_entry_gen(tern_node *rom_db, uint8_t *rom, uint32_t
 	return tern_find_node(rom_db, product_id + 3);
 }
 
+tern_node *romdb_find_entry(tern_node *rom_db, uint8_t *rom, uint32_t rom_size)
+{
+	return find_romdb_entry_gen(rom_db, rom, rom_size);
+}
+
 static void configure_nonmap_entry(rom_info *info, tern_node *entry, uint8_t *rom, uint32_t rom_size)
 {
 	info->mapper_type = MAPPER_NONE;
@@ -1492,6 +1504,9 @@ rom_info configure_rom_32x(tern_node *rom_db, void *vrom, uint32_t rom_size, voi
 rom_info configure_rom(tern_node *rom_db, void *vrom, uint32_t rom_size, void *lock_on, uint32_t lock_on_size, memmap_chunk const *base_map, uint32_t base_chunks)
 {
 	uint8_t *rom = vrom;
+	if (edmd_detect(rom, rom_size)) {
+		return edmd_configure_rom(rom, rom_size, base_map, base_chunks);
+	}
 	tern_node *entry = find_romdb_entry_gen(rom_db, rom, rom_size);
 	if (!entry) {
 		debug_message("Not found in ROM DB, examining header\n\n");

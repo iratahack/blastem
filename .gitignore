@@ -1,0 +1,47 @@
+# CPU cores generated from the *.cpu descriptions by cpu_dsl.py
+/m68k.c
+/m68k.h
+/z80.c
+/z80.h
+/sh2.c
+/sh2.h
+/upd78k2.c
+/upd78k2.h
+
+# rom.db and systems.cfg embedded as C strings
+/rom.db.c
+/systems.cfg.c
+
+# objects
+/obj/
+*.o
+*.d
+
+# standalone emulator and tools
+/blastem
+/blastem.exe
+/dis
+/zdis
+/upddis
+/sh2dis
+/termhelper
+/trans
+/ztestrun
+/ztestgen
+/stateview
+/vgmplay
+/vgmsplit
+
+# libretro core
+/libblastem.so
+/libblastem.dll
+/libblastem.dylib
+/libblastem.a
+/blastem_libretro.so
+/blastem_libretro.dll
+/blastem_libretro.dylib
+/blastem_libretro.a
+/blastem_libretro_emscripten.bc
+
+# 68K test generation output
+/generated_tests/

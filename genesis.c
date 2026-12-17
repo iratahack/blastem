@@ -20,6 +20,7 @@
 #include "bindings.h"
 #include "jcart.h"
 #include "radica.h"
+#include "edmd.h"
 #include "config.h"
 #include "event_log.h"
 #include "paths.h"
@@ -1328,7 +1329,10 @@ static m68k_context * io_write(uint32_t location, m68k_context * context, uint8_
 				}
 			} else if (location == 0x6000) {
 				gen->z80_bank_reg = (gen->z80_bank_reg >> 1 | value << 8) & 0x1FF;
-				if (gen->z80_bank_reg < 0x80) {
+				if (gen->edmd) {
+					//the cart is banked, so mem_pointers[2] + bank isn't what the 68K sees there
+					gen_update_z80_bank_pointer(gen);
+				} else if (gen->z80_bank_reg < 0x80) {
 					gen->z80->mem_pointers[1] = (gen->z80_bank_reg << 15) + ((char *)gen->z80->mem_pointers[2]);
 				} else {
 					gen->z80->mem_pointers[1] = NULL;
@@ -1518,6 +1522,9 @@ static uint8_t io_read(uint32_t location, m68k_context * context)
 			case 0x0:
 				//version bits should be 0 for now since we're not emulating TMSS
 				value = gen->version_reg;
+				if (gen->edmd) {
+					value = edmd_version_reg(gen, value);
+				}
 				break;
 			case 0x1:
 				value = io_data_read(gen->io.ports, context->cycles);
@@ -2115,6 +2122,8 @@ static void handle_reset_requests(genesis_context *gen)
 			}
 			if (gen->mapper_type == MAPPER_RADICA) {
 				radica_reset(gen);
+			} else if (gen->edmd) {
+				edmd_reset(gen);
 			}
 			//Is there any sort of VDP reset?
 			m68k_reset(gen->m68k);
@@ -2246,6 +2255,9 @@ static void persist_save(system_header *system)
 {
 	genesis_context *gen = (genesis_context *)system;
 	FILE *f;
+	if (gen->edmd) {
+		edmd_persist(gen);
+	}
 	if (gen->expansion) {
 		segacd_context *cd = gen->expansion;
 		char *bram_name = path_append(system->save_dir, "internal.bram");
@@ -2290,6 +2302,9 @@ static void persist_save(system_header *system)
 static void load_save(system_header *system)
 {
 	genesis_context *gen = (genesis_context *)system;
+	if (gen->edmd) {
+		edmd_load_flash(gen);
+	}
 	FILE * f = fopen(save_filename, "rb");
 	if (f) {
 		uint32_t read = fread(gen->save_storage, 1, gen->save_size, f);
@@ -2360,6 +2375,7 @@ static void soft_reset(system_header *system)
 static void free_genesis(system_header *system)
 {
 	genesis_context *gen = (genesis_context *)system;
+	edmd_free(gen);
 	if (gen->expansion) {
 		free_segacd(gen->expansion);
 	}
@@ -3011,6 +3027,13 @@ static genesis_context *shared_init_gen(rom_info info, void *lock_on, uint32_t l
 
 	tern_node *model = get_model(config, SYSTEM_GENESIS);
 	uint8_t tmss = !strcmp(tern_find_ptr_default(model, "tmss", "off"), "on");
+	if (info.mapper_type == MAPPER_EDMD && tmss) {
+		//no TMSS for the EverDrive: the TMSS ROM swap would fight the cart's own banking.
+		//shared_init already set the console up for TMSS, so undo that as well
+		tmss = 0;
+		gen->version_reg &= ~0xF;
+		gen->vdp_unlocked = 1;
+	}
 
 	//This must happen before we generate memory access functions in init_m68k_opts
 	uint8_t next_ptr_index = 0;
@@ -3218,6 +3241,8 @@ static genesis_context *shared_init_gen(rom_info info, void *lock_on, uint32_t l
 		}
 	} else if (gen->mapper_type == MAPPER_RADICA) {
 		radica_reset(gen);
+	} else if (gen->mapper_type == MAPPER_EDMD) {
+		edmd_init(gen);
 	}
 	gen->reset_cycle = CYCLE_NEVER;
 

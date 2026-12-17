@@ -56,6 +56,7 @@ enum {
 	MAPPER_SMS_CODEMASTERS,
 	MAPPER_SMS_SUPER_GAME_30,
 	MAPPER_RADICA,
+	MAPPER_EDMD,
 };
 
 
@@ -92,6 +93,10 @@ struct rom_info {
 #define GAME_ID_LEN 11
 
 tern_node *get_rom_db();
+//finds the ROM DB entry for a Genesis ROM in big-endian byte order, or NULL; may write to rom
+//between rom_size and nearest_pow2(rom_size) to fill in a mirror
+tern_node *romdb_find_entry(tern_node *rom_db, uint8_t *rom, uint32_t rom_size);
+void handle_io_overrides(tern_node *entry, rom_info *info);
 rom_info configure_rom(tern_node *rom_db, void *vrom, uint32_t rom_size, void *lock_on, uint32_t lock_on_size, memmap_chunk const *base_map, uint32_t base_chunks);
 rom_info configure_rom_32x(tern_node *rom_db, void *vrom, uint32_t rom_size, void *lock_on, uint32_t lock_on_size, memmap_chunk const *base_map, uint32_t base_chunks);
 rom_info configure_rom_sms(tern_node *rom_db, uint8_t *rom, uint32_t rom_size, memmap_chunk const *base_chunks, uint32_t num_base_chunks);
