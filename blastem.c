@@ -319,9 +319,10 @@ void lockon_media(char *lock_on_path)
 
 static uint32_t opts = 0;
 static uint8_t force_region = 0;
-//SD card image of the emulated Mega EverDrive (-E), NULL when not in use, and
-//the OS image to boot instead of the card's /EDMD/MDOS.BIN (-M)
+//SD card image of the emulated Mega EverDrive (-E), NULL when not in use, its boot
+//ROM dump (-B) and the OS image to boot instead of the card's /EDMD/MDOS.BIN (-M)
 static char *edmd_sd_path;
+static char *edmd_boot_path;
 static char *edmd_os_path;
 void init_system_with_media(char *path, system_type force_stype)
 {
@@ -346,8 +347,9 @@ void init_system_with_media(char *path, system_type force_stype)
 	system_type stype = SYSTEM_UNKNOWN;
 	if (edmd_sd_path && !strcmp(path, edmd_sd_path)) {
 		//reloading the Mega EverDrive: power cycle the cart with the same SD card
-		if (!edmd_load_media(path, edmd_os_path, &cart)) {
-			fatal_error("Failed to open SD card image %s for reading\n", path);
+		const char *err = edmd_load_media(path, edmd_boot_path, edmd_os_path, &cart);
+		if (err) {
+			fatal_error("Mega EverDrive: %s\n", err);
 		}
 		stype = SYSTEM_GENESIS;
 	} else {
@@ -558,6 +560,13 @@ int main(int argc, char ** argv)
 				//the cart is set up after the options, so that -M can come after -E
 				loaded = 1;
 				break;
+			case 'B':
+				i++;
+				if (i >= argc) {
+					fatal_error("-B must be followed by a boot ROM filename\n");
+				}
+				edmd_boot_path = strdup(argv[i]);
+				break;
 			case 'M':
 				i++;
 				if (i >= argc) {
@@ -600,6 +609,8 @@ int main(int argc, char ** argv)
 					"	-E FILE     Emulate a Mega EverDrive cartridge with FILE as its SD card\n"
 					"	            image (a FAT16/FAT32 card with the OS in /EDMD/MDOS.BIN).\n"
 					"	            Takes the place of ROMFILE\n"
+					"	-B FILE     With -E, the Mega EverDrive boot ROM: a dump of the cart's\n"
+					"	            0x000000-0x07FFFF, or the first part of one (required)\n"
 					"	-M FILE     With -E, boot FILE as the Mega EverDrive OS instead of\n"
 					"	            /EDMD/MDOS.BIN on the SD card\n"
 					"	-d          Enter debugger on startup\n"
@@ -631,15 +642,19 @@ int main(int argc, char ** argv)
 		}
 	}
 
-	if (edmd_os_path && !edmd_sd_path) {
-		fatal_error("-M needs -E: the OS image is booted on the emulated Mega EverDrive\n");
+	if ((edmd_os_path || edmd_boot_path) && !edmd_sd_path) {
+		fatal_error("-B and -M need -E: they are for the emulated Mega EverDrive\n");
+	}
+	if (edmd_sd_path && !edmd_boot_path) {
+		fatal_error("-E needs -B with the Mega EverDrive boot ROM\n");
 	}
 	if (edmd_sd_path) {
 		if (cart.chain) {
 			fatal_error("-o can't be used with -E: the Mega EverDrive takes no lock-on cartridge\n");
 		}
-		if (!edmd_load_media(edmd_sd_path, edmd_os_path, &cart)) {
-			fatal_error("Failed to open SD card image %s for reading\n", edmd_sd_path);
+		const char *err = edmd_load_media(edmd_sd_path, edmd_boot_path, edmd_os_path, &cart);
+		if (err) {
+			fatal_error("Mega EverDrive: %s\n", err);
 		}
 		romfname = strdup(edmd_sd_path);
 		stype = SYSTEM_GENESIS;

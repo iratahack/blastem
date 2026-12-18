@@ -16,10 +16,11 @@
 typedef struct genesis_context genesis_context;
 typedef struct edmd_state edmd_state;
 
-//Builds the boot ROM in media and remembers sd_image_path for the cart that the
-//boot ROM gets configured with. os_path, if not NULL, is booted instead of
-///EDMD/MDOS.BIN on the card. Returns 0 if the SD card image can't be opened.
-uint8_t edmd_load_media(const char *sd_image_path, const char *os_path, system_media *media);
+//Puts the boot ROM dump from boot_rom_path (up to 512 KB) in media and remembers
+//sd_image_path for the cart that the boot ROM gets configured with. os_path, if not
+//NULL, is booted instead of /EDMD/MDOS.BIN on the card. Returns NULL on success, or
+//what went wrong.
+const char *edmd_load_media(const char *sd_image_path, const char *boot_rom_path, const char *os_path, system_media *media);
 uint8_t edmd_detect(uint8_t *rom, uint32_t rom_size);
 rom_info edmd_configure_rom(uint8_t *rom, uint32_t rom_size, memmap_chunk const *base_map, uint32_t base_chunks);
 //Called once the 68K context exists (power on)

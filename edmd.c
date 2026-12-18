@@ -5,21 +5,22 @@
  BlastEm is free software distributed under the terms of the GNU General Public License version 3 or greater. See COPYING for full license text.
 
  The register model follows the EDMD OS sources (the C port of MDOSV1.BIN: hybrid/boot.s,
- c/boot.c and its test harness test/emutest.py):
+ c/boot.c and its test harness test/emutest.py), and the cart's own boot ROM drives the
+ same registers:
 
  Boot mode (power on, and reset when the game was started with "reset to menu"):
-   000000-07FFFF  boot ROM. Built here, since the real one is not available: header,
-                  the descriptor the OS reads at 0x200 (font, USB callbacks), the version
-                  words at 0x1A0-0x1A7, interrupt thunks into the OS entry table, the 8x8
-                  font and the loader stub. The loader stub copies MDOS.BIN, which the
-                  emulator stages at 0x10000 (high level emulation of the SD/FAT part of
-                  the real boot loader), to work RAM at 0xFF0000 and jumps to its entry.
+   000000-07FFFF  boot ROM: a dump of the real one ("EverDrive-MD bootloader v2"), read
+                  from the file given with -B, blank above its end. It sets up the console, initializes the SD card over
+                  SPI, mounts its FAT file system and loads /EDMD/MDOS.BIN to work RAM at
+                  0xFF0000. The OS reads its font, boot info and USB callbacks through the
+                  descriptor at 0x200, and the version words at 0x1A0-0x1A7.
    080000-08000F  register file: +0 index, +2 data of register [index], +4 system control,
                   +6 status (busy flag, always ready here)
                     reg 0  SPI data: a write clocks 8 or 16 bits, a read returns the last
                            received bits (and clocks 0xFF/0xFFFF in auto-read mode)
                     reg 1  SD control: bit 0 chip select high, bit 2 16-bit transfers,
-                           bit 3 auto-read
+                           bit 3 auto-read. Bit 15 reads back bit 0 of the last 0xA130xx
+                           write (the boot ROM's self test checks it)
                     reg 3  flash bank (1 MB) shown in the 0x200000 window
                     reg 4  control: bits 0-2 game type, bit 3 start game, bit 4 ROM above
                            2 MB, bit 5 region override (reg 6 on the version port),
@@ -41,7 +42,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
 #include "genesis.h"
 #include "edmd.h"
 #include "util.h"
@@ -49,17 +49,14 @@
 #include "blastem.h"
 #include "romdb.h"
 #include "io.h"
-#include "edmd_font.h"
 
 #define SLOT_SIZE      0x80000
 #define NUM_SLOTS      8
 #define BOOT_ROM_SIZE  SLOT_SIZE
-#define BOOT_FONT      0x1000
-#define BOOT_DESC      0x200
-#define BOOT_STATUS    0x2F0
-#define BOOT_CODE      0x300
+//-M: the host OS is put in the blank part of the boot ROM, the loader copies it from there
 #define BOOT_OS        0x10000
-#define BOOT_OS_MAX    0x10000
+//the loader reads 0x70 sectors: work RAM up to its file system state at 0xFFE000
+#define BOOT_OS_MAX    0xE000
 #define FLASH_SIZE     (8 * 1024 * 1024)
 #define FLASH_SECTOR   0x2000
 #define CART_RAM_SIZE  0x20000
@@ -81,6 +78,7 @@ enum {
 #define SD_CS_HIGH   0x01
 #define SD_16BIT     0x04
 #define SD_AUTO_READ 0x08
+#define SD_MAPPER_BIT 0x8000
 
 #define CTRL_TYPE_MASK     0x07
 #define CTRL_GAME          0x08
@@ -94,16 +92,6 @@ enum {
 #define TYPE_CD_BIOS 4
 
 #define CPLD_VERSION 1
-
-//boot loader status word in the boot ROM, read by the loader stub
-enum {
-	BOOT_OK,
-	BOOT_NO_CARD,
-	BOOT_NO_FAT,
-	BOOT_NO_OS,
-	BOOT_IO_ERROR,
-	BOOT_NO_OS_FILE
-};
 
 enum {
 	SD_IDLE,
@@ -159,179 +147,99 @@ static char *pending_sd_path;
 static char *pending_os_path;
 
 /*
- Boot ROM code at BOOT_CODE (hand assembled, m68k-elf-as -m68000):
- 0x300 reset:  move.w #0x2700,sr; TMSS "SEGA" write if the version port says so
-               bsr.w vdpinit
-               move.w (0x2F0).w,d0; bne error
-               lea 0x10000,a0; lea 0xFF0000,a1; move.w #0x3FFF,d1
-               1: move.l (a0)+,(a1)+; dbra d1,1b      copy MDOS.BIN (64 KB)
-               move.b #3,0xFF0012                     SD card type: SDHC (block addressed)
-               movea.l 0xFF0000,a0; jmp (a0)          OS entry (0xFF0820)
-       error:  display on, background red, bra.s *
- 0x380 int_ext: move.l a1,-(sp); movea.l 0xFF000C,a1; jmp (a1)   level 2 -> OS table[3]
- 0x390 int_h:   move.l a1,-(sp); movea.l 0xFF0004,a1; jmp (a1)   level 4 -> OS table[1]
- 0x3A0 int_v:   move.l a1,-(sp); movea.l 0xFF0008,a1; jmp (a1)   level 6 -> OS table[2]
-       (the OS's interrupt stubs pop a1 after the registers they pushed)
- 0x3B0 usb_probe: moveq #1,d0; rts      nonzero: no USB link
- 0x3B8 rx_byte:   moveq #0,d0; rts
- 0x3C0 rx_ready:  moveq #1,d0; rts      nonzero: no byte waiting
- 0x3C8 hang:      bra.s *               other exceptions
- 0x3D0 vdpinit: what the real boot loader leaves set up for the OS, whose own VDP init
-               only writes registers 15, 16, 0 and 1:
-               all 19 VDP registers from the table at 0x428, Mode 5 first (registers above
-               0x0A can't be written in Mode 4): display off, plane A 0xC000, plane B 0xE000,
-               window 0xB000, sprites 0xB800, H scroll 0xBC00, H40, auto increment 2.
-               VRAM, CRAM and VSRAM cleared (BlastEm starts them random).
-               Port 1 TH an output (0xA10009 and 0xA10003 = 0x40): the OS only does that
-               after its first "press any key", and A/Start can't be read without it.
-               rts
- 0x428 vdp_regs: 8004 8104 8230 832C 8407 855C 8600 8700 8800 8900 8AFF 8B00 8C81 8D2F
-               8E00 8F02 9011 9100 9200
+ -M: the loader still mounts the card, but instead of opening /EDMD/MDOS.BIN and reading
+ 0x70 sectors of it to 0xFF0000 (0x4B90-0x4BBF: the open and read calls and their error
+ checks), it copies the OS put at BOOT_OS (m68k-elf-as -m68000):
+   lea 0x10000,a0; lea 0xFF0000,a1; move.w #BOOT_OS_MAX/4-1,d1
+   1: move.l (a0)+,(a1)+; dbra d1,1b
+   bra.s 0x4BC0          sets the SD card type in the OS header, calls the OS entry
 */
-static const uint8_t boot_code[] = {
-	0x46, 0xFC, 0x27, 0x00, 0x10, 0x39, 0x00, 0xA1, 0x00, 0x01, 0x02, 0x00, 0x00, 0x0F, 0x67, 0x0A,
-	0x23, 0xFC, 0x53, 0x45, 0x47, 0x41, 0x00, 0xA1, 0x40, 0x00, 0x61, 0x00, 0x00, 0xB4, 0x30, 0x38,
-	0x02, 0xF0, 0x66, 0x26, 0x41, 0xF9, 0x00, 0x01, 0x00, 0x00, 0x43, 0xF9, 0x00, 0xFF, 0x00, 0x00,
-	0x32, 0x3C, 0x3F, 0xFF, 0x22, 0xD8, 0x51, 0xC9, 0xFF, 0xFC, 0x13, 0xFC, 0x00, 0x03, 0x00, 0xFF,
-	0x00, 0x12, 0x20, 0x79, 0x00, 0xFF, 0x00, 0x00, 0x4E, 0xD0, 0x41, 0xF9, 0x00, 0xC0, 0x00, 0x04,
-	0x30, 0xBC, 0x81, 0x44, 0x30, 0xBC, 0x87, 0x00, 0x20, 0xBC, 0xC0, 0x00, 0x00, 0x00, 0x33, 0xFC,
-	0x00, 0x0E, 0x00, 0xC0, 0x00, 0x00, 0x60, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x2F, 0x09, 0x22, 0x79, 0x00, 0xFF, 0x00, 0x0C, 0x4E, 0xD1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x2F, 0x09, 0x22, 0x79, 0x00, 0xFF, 0x00, 0x04, 0x4E, 0xD1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x2F, 0x09, 0x22, 0x79, 0x00, 0xFF, 0x00, 0x08, 0x4E, 0xD1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x70, 0x01, 0x4E, 0x75, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x4E, 0x75, 0x00, 0x00, 0x00, 0x00,
-	0x70, 0x01, 0x4E, 0x75, 0x00, 0x00, 0x00, 0x00, 0x60, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x41, 0xF9, 0x00, 0xC0, 0x00, 0x04, 0x43, 0xF9, 0x00, 0xC0, 0x00, 0x00, 0x45, 0xFA, 0x00, 0x4A,
-	0x72, 0x12, 0x30, 0x9A, 0x51, 0xC9, 0xFF, 0xFC, 0x70, 0x00, 0x20, 0xBC, 0x40, 0x00, 0x00, 0x00,
-	0x32, 0x3C, 0x3F, 0xFF, 0x22, 0x80, 0x51, 0xC9, 0xFF, 0xFC, 0x20, 0xBC, 0xC0, 0x00, 0x00, 0x00,
-	0x72, 0x1F, 0x22, 0x80, 0x51, 0xC9, 0xFF, 0xFC, 0x20, 0xBC, 0x40, 0x00, 0x00, 0x10, 0x72, 0x13,
-	0x22, 0x80, 0x51, 0xC9, 0xFF, 0xFC, 0x13, 0xFC, 0x00, 0x40, 0x00, 0xA1, 0x00, 0x09, 0x13, 0xFC,
-	0x00, 0x40, 0x00, 0xA1, 0x00, 0x03, 0x4E, 0x75, 0x80, 0x04, 0x81, 0x04, 0x82, 0x30, 0x83, 0x2C,
-	0x84, 0x07, 0x85, 0x5C, 0x86, 0x00, 0x87, 0x00, 0x88, 0x00, 0x89, 0x00, 0x8A, 0xFF, 0x8B, 0x00,
-	0x8C, 0x81, 0x8D, 0x2F, 0x8E, 0x00, 0x8F, 0x02, 0x90, 0x11, 0x91, 0x00, 0x92, 0x00, 0x00, 0x00,
+#define BOOT_LOAD 0x4B90
+static const uint8_t boot_load_orig[] = {
+	0x42, 0xA7, 0x48, 0x79, 0x00, 0x00, 0x58, 0x52, 0x4E, 0xB9, 0x00, 0x00, 0x40, 0xD8
 };
-#define BOOT_INT_EXT   0x380
-#define BOOT_INT_H     0x390
-#define BOOT_INT_V     0x3A0
-#define BOOT_USB_PROBE 0x3B0
-#define BOOT_RX_BYTE   0x3B8
-#define BOOT_RX_READY  0x3C0
-#define BOOT_HANG      0x3C8
+static const uint8_t boot_load_host[] = {
+	0x41, 0xF9, 0x00, 0x01, 0x00, 0x00, 0x43, 0xF9, 0x00, 0xFF, 0x00, 0x00, 0x32, 0x3C, 0x37, 0xFF,
+	0x22, 0xD8, 0x51, 0xC9, 0xFF, 0xFC, 0x60, 0x18
+};
 
-static const char boot_serial[] = "BT EDMDBOOT-00";
+//the vectors and header identify the boot ROM; the code past them differs with -M
+#define BOOT_ID_SIZE 0x200
+static uint8_t pending_boot_id[BOOT_ID_SIZE];
 
-static void put_u16be(uint8_t *dst, uint16_t value)
+//Reads the boot ROM dump (big endian, like a ROM file) into a boot slot of blank flash
+static const char *load_boot_rom(const char *path, uint8_t host_os, uint8_t **out)
 {
-	dst[0] = value >> 8;
-	dst[1] = value;
-}
-
-static void put_u32be(uint8_t *dst, uint32_t value)
-{
-	put_u16be(dst, value >> 16);
-	put_u16be(dst + 2, value);
-}
-
-static void put_str(uint8_t *dst, const char *src, uint32_t len)
-{
-	memset(dst, ' ', len);
-	memcpy(dst, src, strlen(src) < len ? strlen(src) : len);
-}
-
-static uint16_t le16(const uint8_t *src)
-{
-	return src[0] | src[1] << 8;
-}
-
-static uint32_t le32(const uint8_t *src)
-{
-	return le16(src) | (uint32_t)le16(src + 2) << 16;
-}
-
-//Builds the boot ROM in big endian byte order (it gets byteswapped with the rest of the cart)
-static uint8_t *build_boot_rom(void)
-{
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return "could not be opened";
+	}
 	uint8_t *rom = aligned_calloc(1, BOOT_ROM_SIZE, 16);
-	memset(rom + BOOT_OS, 0xFF, BOOT_ROM_SIZE - BOOT_OS);
-	put_u32be(rom, 0);
-	put_u32be(rom + 4, BOOT_CODE);
-	for (uint32_t vector = 8; vector < 0x100; vector += 4)
-	{
-		uint32_t target = BOOT_HANG;
-		switch (vector)
+	memset(rom, 0xFF, BOOT_ROM_SIZE);
+	size_t size = fread(rom, 1, BOOT_ROM_SIZE, f);
+	uint8_t too_big = size == BOOT_ROM_SIZE && fgetc(f) != EOF;
+	fclose(f);
+	const char *err = NULL;
+	if (too_big) {
+		err = "is bigger than 512 KB";
+	} else if (size < BOOT_ID_SIZE) {
+		err = "is too small (under 512 bytes)";
+	} else if (host_os && memcmp(rom + BOOT_LOAD, boot_load_orig, sizeof(boot_load_orig))) {
+		//patched for -M below; that needs the v2 loader's code at BOOT_LOAD
+		err = "does not have the OS load code of the EverDrive-MD bootloader v2 that -M needs";
+	} else if (host_os) {
+		//-M puts the OS at BOOT_OS, which is blank in the v2 dump
+		for (uint32_t i = BOOT_OS; i < BOOT_OS + BOOT_OS_MAX && !err; i++)
 		{
-		case 0x68: target = BOOT_INT_EXT; break;
-		case 0x70: target = BOOT_INT_H; break;
-		case 0x78: target = BOOT_INT_V; break;
-		}
-		put_u32be(rom + vector, target);
-	}
-	put_str(rom + 0x100, "SEGA MEGA DRIVE", 16);
-	put_str(rom + 0x110, "(C)EDMD 2026.DEC", 16);
-	put_str(rom + 0x120, "EDMD BOOT LOADER", 48);
-	put_str(rom + 0x150, "EDMD BOOT LOADER", 48);
-	put_str(rom + 0x180, boot_serial, 14);
-	put_str(rom + 0x190, "J", 16);
-	//0x1A0-0x1A7 hold the boot ROM version and its FAT build date and time, the OS
-	//shows the date and time in Device Info
-	put_u16be(rom + 0x1A0, 1);
-	put_u16be(rom + 0x1A2, 0);
-	put_u16be(rom + 0x1A4, (2026 - 1980) << 9 | 12 << 5 | 17);
-	put_u16be(rom + 0x1A6, 0);
-	put_str(rom + 0x1A8, "", 0x1F0 - 0x1A8);
-	put_str(rom + 0x1F0, "JUE", 16);
-
-	//descriptor the OS reads at 0x200
-	put_u32be(rom + BOOT_DESC, BOOT_FONT);           //font tiles
-	put_u32be(rom + BOOT_DESC + 4, 0);               //vector table to copy to 0xFF0020
-	put_u16be(rom + BOOT_DESC + 10, 0);              //... and its size: nothing to copy
-	put_u32be(rom + BOOT_DESC + 12, BOOT_HANG);      //USB loader entry
-	put_u32be(rom + BOOT_DESC + 16, BOOT_USB_PROBE);
-	put_u32be(rom + BOOT_DESC + 20, BOOT_RX_BYTE);
-	put_u32be(rom + BOOT_DESC + 24, BOOT_RX_READY);
-	put_u16be(rom + BOOT_STATUS, BOOT_NO_OS);
-	memcpy(rom + BOOT_CODE, boot_code, sizeof(boot_code));
-
-	//font: 1bpp glyphs to 4bpp tiles, ink in colour 15
-	uint8_t *tile = rom + BOOT_FONT;
-	for (uint32_t i = 0; i < sizeof(edmd_font); i++)
-	{
-		uint8_t row = edmd_font[i];
-		for (int pixel = 0; pixel < 8; pixel += 2, row <<= 2)
-		{
-			*(tile++) = (row & 0x80 ? 0xF0 : 0) | (row & 0x40 ? 0x0F : 0);
+			if (rom[i] && rom[i] != 0xFF) {
+				err = "has data at 0x10000-0x1DFFF, where -M puts the OS";
+			}
 		}
 	}
-	return rom;
+	if (err) {
+		aligned_free(rom);
+		return err;
+	}
+	if (host_os) {
+		memcpy(rom + BOOT_LOAD, boot_load_host, sizeof(boot_load_host));
+	}
+	*out = rom;
+	return NULL;
 }
 
-uint8_t edmd_load_media(const char *sd_image_path, const char *os_path, system_media *media)
+const char *edmd_load_media(const char *sd_image_path, const char *boot_rom_path, const char *os_path, system_media *media)
 {
 	FILE *f = fopen(sd_image_path, "rb");
 	if (!f) {
-		return 0;
+		return "the SD card image could not be opened";
 	}
 	fclose(f);
+	uint8_t *rom;
+	const char *err = load_boot_rom(boot_rom_path, os_path != NULL, &rom);
+	if (err) {
+		static char message[1024];
+		snprintf(message, sizeof(message), "boot ROM %s %s", boot_rom_path, err);
+		return message;
+	}
 	free(pending_sd_path);
 	pending_sd_path = strdup(sd_image_path);
 	free(pending_os_path);
 	pending_os_path = os_path ? strdup(os_path) : NULL;
+	memcpy(pending_boot_id, rom, BOOT_ID_SIZE);
 	memset(media, 0, sizeof(*media));
-	media->buffer = build_boot_rom();
+	media->buffer = rom;
 	media->size = BOOT_ROM_SIZE;
 	media->type = MEDIA_CART;
 	media->orig_path = strdup(sd_image_path);
 	media->dir = path_dirname(sd_image_path);
 	media->name = basename_no_extension(sd_image_path);
 	media->extension = path_extension(sd_image_path);
-	return 1;
+	return NULL;
 }
 
 uint8_t edmd_detect(uint8_t *rom, uint32_t rom_size)
 {
-	return pending_sd_path && rom_size == BOOT_ROM_SIZE && !memcmp(rom + 0x180, boot_serial, sizeof(boot_serial) - 1)
-		&& !memcmp(rom + BOOT_CODE, boot_code, sizeof(boot_code));
+	return pending_sd_path && rom_size == BOOT_ROM_SIZE && !memcmp(rom, pending_boot_id, BOOT_ID_SIZE);
 }
 
 static edmd_state *get_edmd(void *context)
@@ -500,7 +408,7 @@ static uint8_t sd_output(edmd_state *e)
 static uint8_t sd_xfer(edmd_state *e, uint8_t in)
 {
 	sd_card *card = &e->card;
-	if (e->regs[REG_SD] & SD_CS_HIGH) {
+	if (!e->sd || (e->regs[REG_SD] & SD_CS_HIGH)) {
 		return 0xFF;
 	}
 	//the byte shifted out was decided before this one came in
@@ -726,6 +634,8 @@ static uint16_t reg_read(genesis_context *gen, uint32_t offset)
 		{
 		case REG_SPI:
 			return spi_read(e);
+		case REG_SD:
+			return (e->regs[reg] & ~SD_MAPPER_BIT) | (e->sram_enabled ? SD_MAPPER_BIT : 0);
 		case REG_CPLD:
 			return CPLD_VERSION;
 		default:
@@ -939,224 +849,34 @@ rom_info edmd_configure_rom(uint8_t *rom, uint32_t rom_size, memmap_chunk const 
 	return info;
 }
 
-/* ---- boot loader: finds /EDMD/MDOS.BIN the way the OS mounts the card ---- */
+/* ---- boot mode ---- */
 
-typedef struct {
-	uint32_t fat_start;
-	uint32_t root;          //FAT16: first root directory sector, FAT32: root cluster
-	uint32_t root_sectors;  //FAT16 only
-	uint32_t data_start;
-	uint32_t clusters;
-	uint8_t  sectors_per_cluster;
-	uint8_t  is_fat32;
-} fat_volume;
-
-static uint8_t fat_type(const uint8_t *sector)
-{
-	if (!strncasecmp((const char *)sector + 0x36, "FAT16", 5)) {
-		return 16;
-	}
-	if (!strncasecmp((const char *)sector + 0x52, "FAT32", 5)) {
-		return 32;
-	}
-	return 0;
-}
-
-static uint8_t fat_mount(edmd_state *e, fat_volume *vol)
-{
-	uint8_t sector[SECTOR_SIZE];
-	uint32_t start = 0;
-	if (!sd_read_sector(e, 0, sector)) {
-		return 0;
-	}
-	uint8_t type = fat_type(sector);
-	if (!type) {
-		//MBR: first partition
-		start = le32(sector + 0x1C6);
-		if (!sd_read_sector(e, start, sector)) {
-			return 0;
-		}
-		type = fat_type(sector);
-		if (!type) {
-			return 0;
-		}
-	}
-	if (le16(sector + 0xB) != SECTOR_SIZE || !sector[0xD] || !sector[0x10]) {
-		return 0;
-	}
-	vol->is_fat32 = type == 32;
-	vol->sectors_per_cluster = sector[0xD];
-	uint32_t fat_size = vol->is_fat32 ? le32(sector + 0x24) : le16(sector + 0x16);
-	uint32_t total = le16(sector + 0x13);
-	if (!total) {
-		total = le32(sector + 0x20);
-	}
-	vol->fat_start = start + le16(sector + 0xE);
-	vol->root_sectors = (le16(sector + 0x11) * 32 + SECTOR_SIZE - 1) / SECTOR_SIZE;
-	uint32_t root_start = vol->fat_start + sector[0x10] * fat_size;
-	vol->data_start = root_start + vol->root_sectors;
-	vol->root = vol->is_fat32 ? le32(sector + 0x2C) : root_start;
-	vol->clusters = (total - (vol->data_start - start)) / vol->sectors_per_cluster + 2;
-	return 1;
-}
-
-static uint32_t fat_next_cluster(edmd_state *e, fat_volume *vol, uint32_t cluster)
-{
-	uint8_t sector[SECTOR_SIZE];
-	uint32_t offset = cluster * (vol->is_fat32 ? 4 : 2);
-	if (!sd_read_sector(e, vol->fat_start + offset / SECTOR_SIZE, sector)) {
-		return 0;
-	}
-	offset %= SECTOR_SIZE;
-	return vol->is_fat32 ? le32(sector + offset) & 0x0FFFFFFF : le16(sector + offset);
-}
-
-static uint8_t fat_valid_cluster(fat_volume *vol, uint32_t cluster)
-{
-	return cluster >= 2 && cluster < vol->clusters;
-}
-
-static uint32_t cluster_sector(fat_volume *vol, uint32_t cluster)
-{
-	return vol->data_start + (cluster - 2) * vol->sectors_per_cluster;
-}
-
-//Looks for an 8.3 name ("NAME    EXT") in a directory; dir_cluster 0 is the FAT16 root
-static uint8_t fat_find(edmd_state *e, fat_volume *vol, uint32_t dir_cluster, const char *name, uint8_t want_dir, uint32_t *cluster, uint32_t *size)
-{
-	uint8_t sector[SECTOR_SIZE];
-	uint32_t sector_num = 0, left = 0;
-	uint32_t limit = vol->clusters;
-	if (!dir_cluster) {
-		sector_num = vol->root;
-		left = vol->root_sectors;
-	}
-	for (;;)
-	{
-		if (!left) {
-			if (!dir_cluster || !fat_valid_cluster(vol, dir_cluster) || !limit--) {
-				return 0;
-			}
-			sector_num = cluster_sector(vol, dir_cluster);
-			left = vol->sectors_per_cluster;
-			dir_cluster = fat_next_cluster(e, vol, dir_cluster);
-		}
-		if (!sd_read_sector(e, sector_num++, sector)) {
-			return 0;
-		}
-		left--;
-		for (const uint8_t *entry = sector; entry < sector + SECTOR_SIZE; entry += 32)
-		{
-			if (!entry[0]) {
-				return 0;
-			}
-			uint8_t attr = entry[0xB];
-			if (entry[0] == 0xE5 || attr == 0xF || (attr & 0x8) || !(attr & 0x10) != !want_dir) {
-				continue;
-			}
-			uint8_t match = 1;
-			for (int i = 0; i < 11 && match; i++)
-			{
-				match = toupper(entry[i]) == name[i];
-			}
-			if (match) {
-				*cluster = (vol->is_fat32 ? (uint32_t)le16(entry + 0x14) << 16 : 0) | le16(entry + 0x1A);
-				*size = le32(entry + 0x1C);
-				return 1;
-			}
-		}
-	}
-}
-
-static uint8_t load_os(edmd_state *e, uint8_t *dst, uint32_t *loaded)
-{
-	fat_volume vol;
-	if (!fat_mount(e, &vol)) {
-		return BOOT_NO_FAT;
-	}
-	uint32_t cluster, size;
-	if (!fat_find(e, &vol, vol.is_fat32 ? vol.root : 0, "EDMD       ", 1, &cluster, &size)) {
-		return BOOT_NO_OS;
-	}
-	if (!fat_find(e, &vol, cluster, "MDOS    BIN", 0, &cluster, &size) || !size) {
-		return BOOT_NO_OS;
-	}
-	if (size > BOOT_OS_MAX) {
-		size = BOOT_OS_MAX;
-	}
-	uint32_t copied = 0;
-	while (copied < size)
-	{
-		if (!fat_valid_cluster(&vol, cluster)) {
-			return BOOT_IO_ERROR;
-		}
-		uint32_t sector = cluster_sector(&vol, cluster);
-		for (uint32_t i = 0; i < vol.sectors_per_cluster && copied < size; i++, copied += SECTOR_SIZE)
-		{
-			uint8_t buffer[SECTOR_SIZE];
-			if (!sd_read_sector(e, sector + i, buffer)) {
-				return BOOT_IO_ERROR;
-			}
-			uint32_t len = size - copied < SECTOR_SIZE ? size - copied : SECTOR_SIZE;
-			memcpy(dst + copied, buffer, len);
-		}
-		if (copied < size) {
-			cluster = fat_next_cluster(e, &vol, cluster);
-		}
-	}
-	*loaded = size;
-	return BOOT_OK;
-}
-
-//The OS given on the command line instead of the one on the card
-static uint8_t load_os_file(edmd_state *e, uint8_t *dst, uint32_t *loaded)
-{
-	FILE *f = fopen(e->os_path, "rb");
-	if (!f) {
-		return BOOT_NO_OS_FILE;
-	}
-	size_t size = fread(dst, 1, BOOT_OS_MAX, f);
-	fclose(f);
-	if (!size) {
-		return BOOT_NO_OS_FILE;
-	}
-	*loaded = size;
-	return BOOT_OK;
-}
-
-//What the real boot loader does over SPI: mount the card and load MDOS.BIN. It is put
-//in the boot ROM, and the loader stub copies it to work RAM.
-static void stage_os(edmd_state *e)
+//-M: the OS from the host, in the boot ROM where the patched loader copies it from
+static void stage_host_os(edmd_state *e)
 {
 	uint8_t *os = e->boot_rom + BOOT_OS;
-	uint32_t size = 0;
-	uint16_t status;
-	if (!e->sd) {
-		status = BOOT_NO_CARD;
-	} else if (e->os_path) {
-		status = load_os_file(e, os, &size);
-	} else {
-		status = load_os(e, os, &size);
+	memset(os, 0, BOOT_OS_MAX);
+	FILE *f = fopen(e->os_path, "rb");
+	size_t size = 0;
+	if (f) {
+		size = fread(os, 1, BOOT_OS_MAX, f);
+		//images are often padded, only warn when what doesn't fit isn't padding
+		int c;
+		while ((c = fgetc(f)) != EOF && (c == 0 || c == 0xFF)) {}
+		if (c != EOF) {
+			warning("EDMD: only the first %u bytes of the OS file %s fit in work RAM, like on the real cart\n", BOOT_OS_MAX, e->os_path);
+		}
+		fclose(f);
 	}
-	if (status == BOOT_OK) {
-		memset(os + size, 0, BOOT_OS_MAX - size);
+	if (!size) {
+		warning("EDMD: the OS file %s could not be read\n", e->os_path);
+	} else {
+		debug_message("EDMD: loaded the OS (%u bytes) from %s\n", (uint32_t)size, e->os_path);
+	}
 #ifndef BLASTEM_BIG_ENDIAN
-		byteswap_rom(BOOT_OS_MAX, (uint16_t *)os);
+	//the rest of the boot ROM is in host word order
+	byteswap_rom(BOOT_OS_MAX, (uint16_t *)os);
 #endif
-		debug_message("EDMD: loaded the OS (%u bytes) from %s\n", size, e->os_path ? e->os_path : "/EDMD/MDOS.BIN");
-	} else if (status == BOOT_NO_OS_FILE) {
-		warning("EDMD: cannot boot: the OS file %s could not be read\n", e->os_path);
-	} else {
-		static const char *const messages[] = {
-			[BOOT_NO_CARD] = "the SD card image could not be opened",
-			[BOOT_NO_FAT] = "no FAT16 or FAT32 file system was found on it",
-			[BOOT_NO_OS] = "/EDMD/MDOS.BIN was not found on it",
-			[BOOT_IO_ERROR] = "/EDMD/MDOS.BIN could not be read from it",
-		};
-		warning("EDMD: cannot boot from SD card image %s: %s\n", e->sd_path, messages[status]);
-	}
-	//the boot ROM is in host word order now
-	((uint16_t *)e->boot_rom)[BOOT_STATUS >> 1] = status;
 }
 
 static void enter_boot_mode(genesis_context *gen)
@@ -1168,14 +888,17 @@ static void enter_boot_mode(genesis_context *gen)
 	e->regs[REG_SD] = SD_CS_HIGH;
 	e->index = 0;
 	e->prog_pending = e->erase_armed = 0;
-	//the boot loader initializes the card again, which ends whatever it was doing
+	//the boot ROM starts the card over with CMD0, which ends whatever it was doing
 	memset(&e->card, 0, sizeof(e->card));
 	e->card.state = SD_IDLE;
+	e->card.idle = 1;
 	for (int i = 0; i < NUM_SLOTS; i++)
 	{
 		e->ssf_banks[i] = i;
 	}
-	stage_os(e);
+	if (e->os_path) {
+		stage_host_os(e);
+	}
 	update_map(gen);
 	invalidate_cart_code(gen);
 	if (e->io_game) {
@@ -1211,7 +934,9 @@ void edmd_init(genesis_context *gen)
 		e->sd_size = ftello(e->sd);
 #endif
 	}
-	//the boot loader leaves the card initialized and selected
+	if (!e->sd) {
+		warning("EDMD: SD card image %s could not be opened, the boot ROM will find no card\n", e->sd_path);
+	}
 	enter_boot_mode(gen);
 }
 
