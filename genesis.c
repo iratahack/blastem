@@ -637,6 +637,9 @@ static m68k_context *sync_components(m68k_context * context, uint32_t address)
 			if (gen->mapper_type == MAPPER_JCART) {
 				jcart_adjust_cycles(gen, deduction);
 			}
+			if (gen->edmd) {
+				edmd_adjust_cycles(gen, deduction);
+			}
 			context->cycles -= deduction;
 			z80_adjust_cycles(z_context, deduction);
 			ym_adjust_cycles(gen->ym, deduction);

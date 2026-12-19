@@ -15,7 +15,7 @@
                   0xFF0000. The OS reads its font, boot info and USB callbacks through the
                   descriptor at 0x200, and the version words at 0x1A0-0x1A7.
    080000-08000F  register file: +0 index, +2 data of register [index], +4 system control,
-                  +6 status (busy flag, always ready here)
+                  +6 status: non-zero while the flash is programming or erasing
                     reg 0  SPI data: a write clocks 8 or 16 bits, a read returns the last
                            received bits (and clocks 0xFF/0xFFFF in auto-read mode)
                     reg 1  SD control: bit 0 chip select high, bit 2 16-bit transfers,
@@ -30,7 +30,12 @@
                   at the top, and a game's save RAM is the first 32 KB)
    200000-2FFFFF  1 MB window into the 8 MB flash. Program: 0x2400 to 0x200AAA, then two
                   words. Erase: unlock sequence ending in 0x0008 at 0x200AAA, then 0x3000
-                  to each 8 KB sector.
+                  to each 8 KB sector. While a program or erase is in progress the chip
+                  answers every read with its status word (DQ7 inverted data, DQ6 toggling),
+                  and the boot ROM is in the same chip: reading it then, which includes
+                  running code from it, gets status words, not the code. So every routine
+                  that programs or erases the flash has to run from work RAM and wait for
+                  the busy flag at +6 before anything reads the boot ROM again.
  Game mode (written by the OS through reg 4, which then jumps to the game's reset vector):
    flash at 000000-3FFFFF, save RAM at 200000 for ROMs up to 2 MB (bigger ROMs switch it in
    with 0xA130F1 bit 0), and the SSF mapper (0xA130F2-0xA130FE, 512 KB banks) for type SSF.
@@ -62,6 +67,9 @@
 #define CART_RAM_SIZE  0x20000
 #define GAME_SRAM_SIZE 0x8000
 #define SECTOR_SIZE    512
+//flash busy times in microseconds: typical for this kind of part, not measured on a cart
+#define FLASH_PROG_US  10
+#define FLASH_ERASE_US 1000
 
 enum {
 	REG_SPI,
@@ -92,6 +100,12 @@ enum {
 #define TYPE_CD_BIOS 4
 
 #define CPLD_VERSION 1
+
+enum {
+	FLASH_READY,
+	FLASH_PROGRAMMING,
+	FLASH_ERASING
+};
 
 enum {
 	SD_IDLE,
@@ -137,6 +151,13 @@ struct edmd_state {
 	uint8_t  sram_enabled;
 	uint8_t  prog_pending;
 	uint8_t  erase_armed;
+	uint8_t  flash_busy;     //FLASH_PROGRAMMING or FLASH_ERASING until busy_until
+	uint8_t  status_toggle;  //DQ6, flips on every status read
+	uint8_t  busy_warned;    //the boot ROM was read during this busy period
+	uint8_t  rom_unmapped;   //slot 0 reads go through cart_read_w (after the first flash operation)
+	uint8_t  rom_read;       //boot ROM read through cart_read_w since its code was last dropped
+	uint16_t status_dq7;     //DQ7 of both bytes: inverted data while programming, 0 while erasing
+	uint32_t busy_until;     //68K cycle (master clocks) the operation ends
 	uint8_t  flash_dirty;
 	uint8_t  sd_read_only;
 	uint8_t  io_game;        //the IO ports are set up for the game in flash, not the OS
@@ -476,6 +497,11 @@ static uint16_t spi_read(edmd_state *e)
 
 /* ---- memory map ---- */
 
+static uint8_t *window_ptr(edmd_state *e, int slot)
+{
+	return e->flash + (e->regs[REG_BANK] & 7) * 2 * SLOT_SIZE + (slot - 4) * SLOT_SIZE;
+}
+
 static void update_map(genesis_context *gen)
 {
 	edmd_state *e = gen->edmd;
@@ -495,9 +521,9 @@ static void update_map(genesis_context *gen)
 				ptr = e->flash + slot * SLOT_SIZE;
 			}
 		} else if (!slot) {
-			ptr = e->boot_rom;
-		} else if (slot == 4 || slot == 5) {
-			ptr = e->flash + (e->regs[REG_BANK] & 7) * 2 * SLOT_SIZE + (slot - 4) * SLOT_SIZE;
+			ptr = e->rom_unmapped ? NULL : e->boot_rom;
+		} else if ((slot == 4 || slot == 5) && !e->flash_busy) {
+			ptr = window_ptr(e, slot);
 		}
 		if (m68k->mem_pointers[slot] != (uint16_t *)ptr) {
 			m68k->mem_pointers[slot] = (uint16_t *)ptr;
@@ -584,6 +610,83 @@ static void enter_game_mode(genesis_context *gen)
 
 static void enter_boot_mode(genesis_context *gen);
 
+static uint32_t us_to_mclks(genesis_context *gen, uint32_t us)
+{
+	return (uint64_t)gen->normal_clock * us / 1000000;
+}
+
+/*
+ While the flash is busy, reads of the chip (the boot ROM in slot 0 and the window in slots 4
+ and 5) go to cart_read_w, which gives status words. No code runs from the window, so its
+ slots only swap their pointer. Code translated from the boot ROM has to be dropped when an
+ operation starts, but doing that for every 4 bytes programmed would be slow: after the first
+ operation of a boot, slot 0 stays unmapped (cart_read_w reads it, also for translation),
+ so rom_read tells whether any boot ROM code was translated since it was last dropped.
+ enter_boot_mode maps it again, the 68K reset reads its vectors through the pointer.
+*/
+static void map_window(genesis_context *gen)
+{
+	edmd_state *e = gen->edmd;
+	for (int slot = 4; slot <= 5; slot++)
+	{
+		gen->m68k->mem_pointers[slot] = e->flash_busy ? NULL : (uint16_t *)window_ptr(e, slot);
+	}
+}
+
+static void drop_boot_rom_code(genesis_context *gen)
+{
+	edmd_state *e = gen->edmd;
+	if (!e->rom_unmapped) {
+		e->rom_unmapped = 1;
+		update_map(gen);
+	} else if (e->rom_read) {
+		m68k_invalidate_code_range(gen->m68k, 0, SLOT_SIZE);
+	}
+	e->rom_read = 0;
+}
+
+//Ends the program or erase once its time is up; returns whether the flash is still busy
+static uint8_t flash_check_busy(genesis_context *gen)
+{
+	edmd_state *e = gen->edmd;
+	if (e->flash_busy && gen->m68k->cycles >= e->busy_until) {
+		e->flash_busy = FLASH_READY;
+		map_window(gen);
+		//code translated from status words
+		drop_boot_rom_code(gen);
+	}
+	return e->flash_busy != FLASH_READY;
+}
+
+static void flash_start_busy(genesis_context *gen, uint8_t op, uint32_t us)
+{
+	edmd_state *e = gen->edmd;
+	uint32_t now = gen->m68k->cycles;
+	//sector erases queued while one runs go after it
+	uint32_t start = e->flash_busy && e->busy_until > now ? e->busy_until : now;
+	e->busy_until = start + us_to_mclks(gen, us);
+	if (!e->flash_busy) {
+		e->busy_warned = 0;
+		drop_boot_rom_code(gen);
+	}
+	e->flash_busy = op;
+	map_window(gen);
+}
+
+static uint16_t flash_status(genesis_context *gen, uint32_t address)
+{
+	edmd_state *e = gen->edmd;
+	if (address < SLOT_SIZE && !e->busy_warned) {
+		e->busy_warned = 1;
+		warning("EDMD: the 68K read the boot ROM at %06X while the flash was %s. The boot ROM is in the flash chip, "
+			"which answers with status words until it is done, so code running from the boot ROM then gets "
+			"status words, not its code; flash program and erase routines must run from work RAM.\n",
+			address, e->flash_busy == FLASH_ERASING ? "erasing" : "programming");
+	}
+	e->status_toggle ^= 1;
+	return e->status_dq7 | (e->status_toggle ? 0x4040 : 0);
+}
+
 static void reg_write(genesis_context *gen, uint32_t offset, uint16_t value)
 {
 	edmd_state *e = gen->edmd;
@@ -645,20 +748,34 @@ static uint16_t reg_read(genesis_context *gen, uint32_t offset)
 	case 4:
 		return e->sysctl;
 	case 6:
-		return 0; //never busy
+		return flash_check_busy(gen);
 	}
 	return 0xFFFF;
 }
 
-static void flash_write(edmd_state *e, uint32_t address, uint16_t value)
+static void flash_write(genesis_context *gen, uint32_t address, uint16_t value)
 {
+	edmd_state *e = gen->edmd;
 	uint32_t window = address & 0xFFFFF;
 	uint32_t offset = (e->regs[REG_BANK] & 7) * 0x100000 + (window & ~1);
+	if (flash_check_busy(gen)) {
+		//only more sector erases are taken while the chip is busy
+		if (e->flash_busy == FLASH_ERASING && value == 0x3000 && e->erase_armed) {
+			memset(e->flash + (offset & ~(FLASH_SECTOR - 1)), 0xFF, FLASH_SECTOR);
+			e->flash_dirty = 1;
+			flash_start_busy(gen, FLASH_ERASING, FLASH_ERASE_US);
+		}
+		return;
+	}
 	if (e->prog_pending) {
 		e->prog_pending--;
 		//host word order, like the other ROM buffers
 		((uint16_t *)e->flash)[offset >> 1] = value;
 		e->flash_dirty = 1;
+		if (!e->prog_pending) {
+			e->status_dq7 = ~value & 0x8080;
+			flash_start_busy(gen, FLASH_PROGRAMMING, FLASH_PROG_US);
+		}
 	} else if (window == 0xAAA && value == 0x2400) {
 		//program: the next two words
 		e->prog_pending = 2;
@@ -669,6 +786,8 @@ static void flash_write(edmd_state *e, uint32_t address, uint16_t value)
 	} else if (value == 0x3000 && e->erase_armed) {
 		memset(e->flash + (offset & ~(FLASH_SECTOR - 1)), 0xFF, FLASH_SECTOR);
 		e->flash_dirty = 1;
+		e->status_dq7 = 0;
+		flash_start_busy(gen, FLASH_ERASING, FLASH_ERASE_US);
 	}
 }
 
@@ -687,6 +806,20 @@ static uint16_t cart_read_w(uint32_t address, void *context)
 	if (e->game_mode) {
 		//only called for unmapped slots, i.e. save RAM
 		return cart_ram_read(e, (address & 0xFFFF) >> 1, 0xFF00);
+	}
+	if (address < SLOT_SIZE || (address >= 0x200000 && address < 0x300000)) {
+		//the flash chip: the boot ROM once it is unmapped, the window while it is busy
+		if (flash_check_busy(m68k->system)) {
+			if (address < SLOT_SIZE) {
+				e->rom_read = 1;
+			}
+			return flash_status(m68k->system, address);
+		}
+		if (address < SLOT_SIZE) {
+			e->rom_read = 1;
+			return ((uint16_t *)e->boot_rom)[address >> 1];
+		}
+		return ((uint16_t *)window_ptr(e, address / SLOT_SIZE))[(address & (SLOT_SIZE - 1)) >> 1];
 	}
 	if (address >= 0x80000 && address < 0x80010) {
 		return reg_read(m68k->system, address & 0xF);
@@ -726,7 +859,7 @@ static void cart_write_w(uint32_t address, void *context, uint16_t value)
 	} else if (address >= 0x80000 && address < 0x80010) {
 		reg_write(m68k->system, address & 0xF, value);
 	} else if (address >= 0x200000 && address < 0x300000) {
-		flash_write(e, address, value);
+		flash_write(m68k->system, address, value);
 	}
 }
 
@@ -888,6 +1021,8 @@ static void enter_boot_mode(genesis_context *gen)
 	e->regs[REG_SD] = SD_CS_HIGH;
 	e->index = 0;
 	e->prog_pending = e->erase_armed = 0;
+	e->flash_busy = FLASH_READY;
+	e->rom_unmapped = e->rom_read = 0;
 	//the boot ROM starts the card over with CMD0, which ends whatever it was doing
 	memset(&e->card, 0, sizeof(e->card));
 	e->card.state = SD_IDLE;
@@ -962,6 +1097,12 @@ void edmd_free(genesis_context *gen)
 	free(e->flash);
 	free(e);
 	gen->edmd = NULL;
+}
+
+void edmd_adjust_cycles(genesis_context *gen, uint32_t deduction)
+{
+	edmd_state *e = gen->edmd;
+	e->busy_until = e->busy_until > deduction ? e->busy_until - deduction : 0;
 }
 
 uint8_t edmd_version_reg(genesis_context *gen, uint8_t value)
@@ -1087,6 +1228,9 @@ void edmd_deserialize(deserialize_buffer *buf, genesis_context *gen)
 	card->idle = load_int8(buf);
 	load_buffer8(buf, card->block, sizeof(card->block));
 	load_buffer8(buf, e->cart_ram, CART_RAM_SIZE);
+	//the flash data is not in the state, so neither is an operation on it
+	e->flash_busy = FLASH_READY;
+	e->rom_read = 1;
 	if (card->cmd_len >= sizeof(card->cmd) || card->resp_len > sizeof(card->resp) || card->pos >= sizeof(card->block)) {
 		card->cmd_len = card->resp_len = card->resp_pos = card->pos = 0;
 		card->state = SD_IDLE;

@@ -28,6 +28,8 @@ void edmd_init(genesis_context *gen);
 //Called on a soft reset, before the 68K reads its vectors
 void edmd_reset(genesis_context *gen);
 void edmd_free(genesis_context *gen);
+//Called when the 68K cycle count is rebased
+void edmd_adjust_cycles(genesis_context *gen, uint32_t deduction);
 uint8_t edmd_version_reg(genesis_context *gen, uint8_t value);
 void edmd_load_flash(genesis_context *gen);
 void edmd_persist(genesis_context *gen);
